@@ -1,4 +1,4 @@
-name: Deploy try.fission-systems.dev
+name: Deploy studio.fission-systems.dev
 on:
   schedule:
     - cron: "23 4 * * *"   # nightly, from Fission's main
@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   site:
-    uses: fission-systems/Fission/.github/workflows/try-pages.yml@main
+    uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main
     with:
       deploy: true
       # ref: v0.7.0        # pin the demo to a release instead of main
