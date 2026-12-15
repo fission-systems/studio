@@ -59,52 +59,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The shared release check (Fission's release-identity.yml): the tag's
+  # commit equals the one its release.json names; a tag that is no longer
+  # the latest returns proceed=false unless rollback is set.
   resolve:
     name: Resolve the release
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      tag: ${{ steps.r.outputs.tag }}
-      sha: ${{ steps.r.outputs.sha }}
-      proceed: ${{ steps.r.outputs.proceed }}
-    steps:
-      - id: r
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          WANT_SHA: ${{ inputs.sha }}
-          ROLLBACK: ${{ inputs.rollback && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          repo=fission-systems/Fission
-          latest="$(gh release view --repo "$repo" --json tagName --jq .tagName)"
-          tag="${TAG:-$latest}"
-          if [[ "$tag" != "$latest" && "$ROLLBACK" != true ]]; then
-            echo "::notice title=Superseded::${tag} is not the latest release (${latest}); nothing deployed. Set rollback to deploy it anyway."
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease \
-            | jq -e '.isDraft == false and .isPrerelease == false' >/dev/null \
-            || { echo "::error::${tag} is not a published final release"; exit 1; }
-          gh release download "$tag" --repo "$repo" --pattern release.json --output release.json
-          jq -e --arg t "$tag" '.tag == $t' release.json >/dev/null
-          sha="$(jq -r .sha release.json)"
-          if [[ -n "$WANT_SHA" && "$WANT_SHA" != "$sha" ]]; then
-            echo "::error::${tag}'s release.json names ${sha}, not ${WANT_SHA}"
-            exit 1
-          fi
-          commit="$(gh api "repos/${repo}/commits/${tag}" --jq .sha)"
-          if [[ "$commit" != "$sha" ]]; then
-            echo "::error::tag ${tag} points at ${commit}, release.json says ${sha}"
-            exit 1
-          fi
-          {
-            echo "tag=${tag}"
-            echo "sha=${sha}"
-            echo "proceed=true"
-          } >> "$GITHUB_OUTPUT"
-          echo "Release site: ${tag} at ${sha}" >> "$GITHUB_STEP_SUMMARY"
+    # First-party: the check tracks Fission main.
+    uses: fission-systems/Fission/.github/workflows/release-identity.yml@ci/release-identity # zizmor: ignore[unpinned-uses]
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ inputs.sha }}
+      follow_latest: true
+      allow_rollback: ${{ inputs.rollback == true }}
 
   release-site:
     name: Release site
