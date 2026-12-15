@@ -1,19 +1,203 @@
 name: Deploy studio.fission-systems.dev
+
+# One Pages site, two builds of Fission's reusable studio-pages.yml:
+#
+#   /          the latest Fission release, built from the commit its
+#              release.json names (never from main)
+#   /nightly/  Fission main, rebuilt every night, kept out of search
+#
+# Every deploy builds both, so a nightly run cannot replace the release site
+# with main, and a release deploy keeps /nightly/. /build.json records what
+# each path was built from; Fission's release-downstream.yml reads it.
+#
+# Fission's "Release downstream" workflow dispatches this with the release's
+# tag and SHA once the release is published. The nightly schedule (and a
+# manual run with no tag) uses the latest release. A tag that is no longer
+# the latest is skipped unless `rollback` is set, so a late run cannot move
+# the site back.
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('release {0}{1} [{2}]', inputs.tag || 'latest', inputs.dry_run && ' (dry-run)' || '', inputs.request_id)
+      || 'nightly' }}
+
 on:
   schedule:
-    - cron: "23 4 * * *"   # nightly, from Fission's main
+    - cron: "23 4 * * *"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Fission release tag for / (empty for the latest release)
+        type: string
+        default: ""
+      sha:
+        description: The commit the release's release.json names (checked when set)
+        type: string
+        default: ""
+      dry_run:
+        description: Build and check both sites, deploy nothing
+        type: boolean
+        default: false
+      request_id:
+        description: Set by Fission's Release downstream workflow to find this run
+        type: string
+        default: ""
+      latest:
+        description: Set by Release downstream (informational; checked again here)
+        type: boolean
+        default: false
+      rollback:
+        description: Allow a tag that is not the latest release (deliberate rollback)
+        type: boolean
+        default: false
+
 permissions:
   contents: read
-  pages: write
-  id-token: write
+
 concurrency:
   group: pages
   cancel-in-progress: false
+
 jobs:
-  site:
-    uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main
+  resolve:
+    name: Resolve the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      sha: ${{ steps.r.outputs.sha }}
+      proceed: ${{ steps.r.outputs.proceed }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          WANT_SHA: ${{ inputs.sha }}
+          ROLLBACK: ${{ inputs.rollback && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          repo=fission-systems/Fission
+          latest="$(gh release view --repo "$repo" --json tagName --jq .tagName)"
+          tag="${TAG:-$latest}"
+          if [[ "$tag" != "$latest" && "$ROLLBACK" != true ]]; then
+            echo "::notice title=Superseded::${tag} is not the latest release (${latest}); nothing deployed. Set rollback to deploy it anyway."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease \
+            | jq -e '.isDraft == false and .isPrerelease == false' >/dev/null \
+            || { echo "::error::${tag} is not a published final release"; exit 1; }
+          gh release download "$tag" --repo "$repo" --pattern release.json --output release.json
+          jq -e --arg t "$tag" '.tag == $t' release.json >/dev/null
+          sha="$(jq -r .sha release.json)"
+          if [[ -n "$WANT_SHA" && "$WANT_SHA" != "$sha" ]]; then
+            echo "::error::${tag}'s release.json names ${sha}, not ${WANT_SHA}"
+            exit 1
+          fi
+          commit="$(gh api "repos/${repo}/commits/${tag}" --jq .sha)"
+          if [[ "$commit" != "$sha" ]]; then
+            echo "::error::tag ${tag} points at ${commit}, release.json says ${sha}"
+            exit 1
+          fi
+          {
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "proceed=true"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release site: ${tag} at ${sha}" >> "$GITHUB_STEP_SUMMARY"
+
+  release-site:
+    name: Release site
+    needs: resolve
+    if: needs.resolve.outputs.proceed == 'true'
+    # First-party: the build recipe tracks Fission main; the source it builds is pinned by `ref`.
+    uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main # zizmor: ignore[unpinned-uses]
     with:
-      deploy: true
-      # ref: v0.7.0        # pin the demo to a release instead of main
+      ref: ${{ needs.resolve.outputs.sha }}
+      expected_sha: ${{ needs.resolve.outputs.sha }}
+      channel: release
+      artifact_name: studio-release
       # processors: x86    # FISSION_WASM_PROCESSORS
+
+  nightly-site:
+    name: Nightly site
+    needs: resolve
+    if: needs.resolve.outputs.proceed == 'true'
+    # First-party: the build recipe tracks Fission main; the source it builds is pinned by `ref`.
+    uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main # zizmor: ignore[unpinned-uses]
+    with:
+      ref: main
+      channel: nightly
+      artifact_name: studio-nightly
+
+  assemble:
+    name: Assemble the site
+    needs: [resolve, release-site, nightly-site]
+    # main failing to build must not hold back the release site.
+    if: always() && needs.release-site.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      NIGHTLY: ${{ needs.nightly-site.result }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: studio-release
+          path: _site
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.nightly-site.result == 'success'
+        with:
+          name: studio-nightly
+          path: _site/nightly
+      - name: Check and record what each path serves
+        run: |
+          set -euo pipefail
+          jq -e --arg sha "$SHA" '.channel == "release" and .sha == $sha' _site/build.json
+          if [[ "$NIGHTLY" == success ]]; then
+            jq -e '.channel == "nightly"' _site/nightly/build.json
+            nightly="$(cat _site/nightly/build.json)"
+          else
+            echo "::warning title=Nightly not built::main did not build; this deploy serves the release only and /nightly/ is absent until the next good nightly."
+            nightly=null
+          fi
+          jq --arg tag "$TAG" --argjson nightly "$nightly" \
+            '{release: (. + {tag: $tag}), nightly: $nightly}' _site/build.json > build.json
+          mv build.json _site/build.json
+          {
+            echo "### studio.fission-systems.dev"
+            echo
+            echo '```json'
+            cat _site/build.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: [resolve, assemble]
+    if: always() && needs.assemble.result == 'success' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      pages: write
+      id-token: write
+    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    steps:
+      - id: d
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+      - name: The site serves the release
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 20); do
+            got="$(curl -fsS -H 'Cache-Control: no-cache' "https://studio.fission-systems.dev/build.json?t=$(date +%s)" | jq -r '.release.sha // empty' || true)"
+            if [[ "$got" == "$SHA" ]]; then echo "serving ${SHA}"; exit 0; fi
+            sleep 30
+          done
+          echo "::error::studio.fission-systems.dev/build.json does not name ${SHA} after 10 minutes"
+          exit 1
