@@ -109,6 +109,13 @@ jobs:
   release-site:
     name: Release site
     needs: resolve
+    # studio-pages.yml declares a deploy job (unused here: no `deploy` input)
+    # that asks for these; a caller must allow them for the file to be valid.
+    # Its build job keeps its own contents: read.
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     if: needs.resolve.outputs.proceed == 'true'
     # First-party: the build recipe tracks Fission main; the source it builds is pinned by `ref`.
     uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main # zizmor: ignore[unpinned-uses]
@@ -122,6 +129,13 @@ jobs:
   nightly-site:
     name: Nightly site
     needs: resolve
+    # studio-pages.yml declares a deploy job (unused here: no `deploy` input)
+    # that asks for these; a caller must allow them for the file to be valid.
+    # Its build job keeps its own contents: read.
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     if: needs.resolve.outputs.proceed == 'true'
     # First-party: the build recipe tracks Fission main; the source it builds is pinned by `ref`.
     uses: fission-systems/Fission/.github/workflows/studio-pages.yml@main # zizmor: ignore[unpinned-uses]
